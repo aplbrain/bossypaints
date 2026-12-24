@@ -9,6 +9,7 @@ from skimage import exposure, filters, measure, morphology
 from skimage.draw import polygon as rasterize_polygon
 from skimage.segmentation import random_walker
 
+from bossypaints import tracked_contour
 from bossypaints.checkpoints import Polygon
 from bossypaints.tasks import TaskInDB
 from bossypaints.unrenderer import volume_to_polygons
@@ -148,6 +149,53 @@ class CopyPropagationMethod:
             polygons=polygons,
             meta={"copied_polygon_count": len(polygons)},
         )
+
+
+class TrackedContourPropagationMethod:
+    name = "tracked_contour"
+    display_name = "Tracked contour"
+
+    def run(self, context: PropagationContext) -> PropagationResult:
+        task, polygons = context.task, context.source_polygons
+        if abs(context.source_z - context.target_z) != 1 or not all(
+            task.z_min <= z < task.z_max for z in (context.source_z, context.target_z)
+        ):
+            raise ValueError("Choose adjacent slices in the task.")
+        if not polygons or any(p.z != context.source_z or p.segmentID != context.segment_id for p in polygons):
+            raise ValueError("Select one segment on the source slice.")
+        crop = _polygon_bbox(polygons, task, tracked_contour.PADDING)
+        if max(crop.width, crop.height) > 2048 or crop.width * crop.height > tracked_contour.MAX_PIXELS:
+            raise ValueError("Select a smaller region for tracked contour.")
+
+        def rasterize(items):
+            # Each polygon owns its holes. An island in another polygon's
+            # negative region must survive regardless of polygon order.
+            mask = np.zeros((crop.height, crop.width), dtype=bool)
+            for item in items:
+                mask |= _rasterize_polygons_to_mask([item], task, crop)
+            return mask
+
+        mask = rasterize(polygons)
+        if not mask.any():
+            raise ValueError("The source outline is empty.")
+        try:
+            predicted, matches = tracked_contour.track(
+                context.load_slice(context.source_z, crop),
+                context.load_slice(context.target_z, crop),
+                mask,
+            )
+            result = _mask_to_polygons(
+                predicted, task, context.segment_id, context.target_z, crop,
+                min_area_px=0, simplify_tolerance=0.25,
+            )
+            if not np.array_equal(rasterize(result), predicted):
+                raise tracked_contour.Uncertain("The outline would lose detail during conversion.")
+        except tracked_contour.Uncertain as exc:
+            fallback = CopyPropagationMethod().run(context)
+            return PropagationResult(self.name, self.display_name, fallback.polygons,
+                                     {"status": "uncertain", "reason": str(exc)})
+        return PropagationResult(self.name, self.display_name, result,
+                                 {"status": "ok", "matches": matches})
 
 
 class RandomWalkerPropagationMethod:
@@ -326,7 +374,9 @@ def _polygon_bbox(polygons: list[Polygon], task: TaskInDB, padding: int) -> Crop
         for region in polygon.positiveRegions + polygon.negativeRegions:
             if len(region) < 3:
                 continue
-            points = np.asarray(region, dtype=np.float32)
+            points = np.asarray(region, dtype=np.float64)
+            if not np.isfinite(points).all():
+                raise ValueError("Expected finite polygon coordinates.")
             x_values.extend((points[:, 0] / res_factor).tolist())
             y_values.extend((points[:, 1] / res_factor).tolist())
 
@@ -390,7 +440,7 @@ def _rasterize_region_into_mask(
     if len(region) < 3:
         return
 
-    points = np.asarray(region, dtype=np.float32)
+    points = np.asarray(region, dtype=np.float64)
     points_x = points[:, 0] / res_factor - crop_box.x0
     points_y = points[:, 1] / res_factor - crop_box.y0
     rr, cc = rasterize_polygon(points_y, points_x, shape=mask.shape)
@@ -538,3 +588,4 @@ def _mask_to_polygons(
 
 register_propagation_method(CopyPropagationMethod())
 register_propagation_method(RandomWalkerPropagationMethod())
+register_propagation_method(TrackedContourPropagationMethod())
