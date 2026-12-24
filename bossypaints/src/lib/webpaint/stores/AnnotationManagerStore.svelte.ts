@@ -107,6 +107,15 @@ export function createAnnotationManagerStore(numberOfLayers: number, zOffset: nu
 			return layerwiseAnnotations[idx];
 		},
 
+		// The canvas paints the last polygon on top. Pick in reverse without reordering the layer.
+		getTopAnnotationAt: (layerIndex: number, point: [number, number]): PolygonAnnotation | null => {
+			const annotations = store.getLayerAnnotations(layerIndex);
+			for (let i = annotations.length - 1; i >= 0; i--) {
+				if (annotations[i].pointIsInside(point)) return annotations[i];
+			}
+			return null;
+		},
+
 		getSegmentAnnotations: (layerIndex: number, segmentID: number): Array<PolygonAnnotation> => {
 			return store
 				.getLayerAnnotations(layerIndex)
@@ -425,7 +434,8 @@ export function createAnnotationManagerStore(numberOfLayers: number, zOffset: nu
 		replaceSegmentAnnotations: (
 			layerIndex: number,
 			segmentID: number,
-			annotations: Array<PolygonAnnotation>
+			annotations: Array<PolygonAnnotation>,
+			placement: 'front' | 'back' = 'front'
 		): void => {
 			const idx = toLayerIndex(layerIndex);
 			if (idx < 0 || idx >= layerwiseAnnotations.length) {
@@ -440,7 +450,11 @@ export function createAnnotationManagerStore(numberOfLayers: number, zOffset: nu
 				return applyDisplayColor(annotation);
 			});
 
-			layerwiseAnnotations[idx] = [...otherAnnotations, ...replacementAnnotations];
+			// Later polygons win in single-channel exports. Keep tracked predictions behind manual labels.
+			layerwiseAnnotations[idx] =
+				placement === 'back'
+					? [...replacementAnnotations, ...otherAnnotations]
+					: [...otherAnnotations, ...replacementAnnotations];
 		},
 
 		replaceSegmentAcrossLayers: ({

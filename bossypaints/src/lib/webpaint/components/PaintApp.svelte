@@ -56,6 +56,7 @@ from BossDB and displays it on the canvas.
 	export let splitSeedColor: SplitSeedLabel = 'red';
 	export let splitSeeds: Array<SplitSeed> = [];
 	export let splitPreviewAnnotations: Array<PolygonAnnotation> = [];
+	export let contourPreview: Array<PolygonAnnotation> = [];
 	export let splitTargetSegmentID: number | null = null;
 	export let splitPreviewSegmentID: number | null = null;
 	export let onAddSplitSeed: (point: { x: number; y: number; z: number }) => void = () => {};
@@ -1153,6 +1154,12 @@ from BossDB and displays it on the canvas.
 					drawSplitSeedsForCurrentLayer(s);
 				}
 			}
+			// Keep the pending contour distinct, even if normal annotations are hidden.
+			for (const annotation of contourPreview) {
+				if (annotation.z === nav.layer) {
+					drawAnnotationWithColor(s, annotation, [34, 211, 238, 24], [34, 211, 238, 255]);
+				}
+			}
 			s.pop();
 
 			// Draw chunk visualization AFTER everything else so it's visible on top
@@ -1274,6 +1281,8 @@ from BossDB and displays it on the canvas.
 		};
 
 		s.keyPressed = (evt: any) => {
+			// p5 also receives events addressed to the modal preview controls.
+			if (contourPreview.length) return;
 			const keyEvent = evt as KeyboardEvent | undefined;
 			const key = keyEvent?.key ?? s.key;
 
@@ -1402,6 +1411,7 @@ from BossDB and displays it on the canvas.
 
 		// Helper function to check if an event should be ignored by p5
 		function shouldIgnoreEvent(evt: any): boolean {
+			if (contourPreview.length) return true;
 			if (!evt || !evt.target) return false;
 
 			const target = evt.target as HTMLElement;
@@ -1488,14 +1498,15 @@ from BossDB and displays it on the canvas.
 				if (longPressTimer) clearTimeout(longPressTimer);
 				if (!nav.drawing) {
 					longPressTimer = setTimeout(() => {
-						if (longPressStartPos) {
+						if (longPressStartPos && !contourPreview.length) {
 							const dx = t.x - longPressStartPos.x;
 							const dy = t.y - longPressStartPos.y;
 							if (Math.hypot(dx, dy) <= LONG_PRESS_MOVE_TOLERANCE) {
 								const dataPos = nav.sceneToData(t.x, t.y);
-								const annoUnderMouse = annotationStore
-									.getAllAnnotations()
-									.find((a) => a.pointIsInside([dataPos.x, dataPos.y]));
+								const annoUnderMouse = annotationStore.getTopAnnotationAt(nav.layer, [
+									dataPos.x,
+									dataPos.y
+								]);
 								if (annoUnderMouse) {
 									annotationStore.setHoveredAnnotation(annoUnderMouse);
 									annotationStore.setCurrentSegmentID(annoUnderMouse.segmentID);

@@ -56,9 +56,10 @@ export const keybindings: Keybinding[] = [
 		matcher: (s) => s.mouseButton === s.RIGHT && !s.keyIsDown(s.SHIFT),
 		handler: (s, annotationStore, nav, evt) => {
 			const mouseDataPos = nav.sceneToData(s.mouseX, s.mouseY);
-			const annoUnderMouse = annotationStore.getAllAnnotations().find((a) => {
-				return a.pointIsInside([mouseDataPos.x, mouseDataPos.y]);
-			});
+			const annoUnderMouse = annotationStore.getTopAnnotationAt(nav.layer, [
+				mouseDataPos.x,
+				mouseDataPos.y
+			]);
 			if (!annoUnderMouse) {
 				annotationStore.setHoveredAnnotation(null);
 				return;

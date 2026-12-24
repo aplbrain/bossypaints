@@ -16,7 +16,7 @@
 	import { Notyf } from 'notyf';
 	import 'notyf/notyf.min.css';
 	import PolygonAnnotation from '$lib/webpaint/PolygonAnnotation';
-	import { onMount, onDestroy } from 'svelte';
+	import { onMount, onDestroy, tick } from 'svelte';
 	import { type SplitMethod, type SplitSeed, type SplitSeedLabel } from '$lib/webpaint/split';
 	import {
 		AnnotationIcon,
@@ -75,9 +75,11 @@
 	let isPropagatingSegment = false;
 	let latestPropagationRequestID = 0;
 	let propagationMode = 'RW';
-	const SEGMENT_PROPAGATION_METHOD = 'random_walker';
 	const SEGMENT_PROPAGATION_LABEL = 'Propagate from last slice';
-	const PROPAGATION_MODE_OPTIONS = ['RW'];
+	const TRACKED_CONTOUR = 'Tracked contour';
+	const PROPAGATION_MODE_OPTIONS = ['RW', TRACKED_CONTOUR];
+	let contourPreview: PolygonAnnotation[] = [];
+	let contourDialog: HTMLDialogElement;
 
 	// Histogram window state (default 8-bit window)
 	let histMin = 0;
@@ -575,6 +577,30 @@
 		});
 	}
 
+	// Preview only on the canvas. Checkpoints and exports see no changes until acceptance.
+	async function reviewContour(annotations: PolygonAnnotation[], targetLayer: number) {
+		const originalLayer = nav.layer;
+		const dialog = contourDialog;
+		let accepted = false;
+		try {
+			contourPreview = annotations;
+			nav.setLayer(targetLayer);
+			// Mount the review controls before the browser assigns modal focus.
+			await tick();
+			if (!dialog.isConnected) return false;
+			dialog.returnValue = 'discard';
+			dialog.showModal();
+			await new Promise<void>((resolve) =>
+				dialog.addEventListener('close', () => resolve(), { once: true })
+			);
+			accepted = dialog.returnValue === 'accept';
+			return accepted;
+		} finally {
+			contourPreview = [];
+			if (!accepted && nav.layer === targetLayer) nav.setLayer(originalLayer);
+		}
+	}
+
 	async function propagateSegmentBetweenLayers({
 		sourceLayer,
 		targetLayer,
@@ -596,40 +622,76 @@
 			return;
 		}
 
+		const tracked = propagationMode === TRACKED_CONTOUR;
+		const draft = annotationStore.currentAnnotation.annotation;
+		if (
+			tracked &&
+			[...draft.positiveRegions, ...draft.negativeRegions].some((ring) => ring.length)
+		) {
+			notyf.error('Finish or discard your drawing before tracking a contour.');
+			return;
+		}
+
 		const requestID = latestPropagationRequestID + 1;
 		latestPropagationRequestID = requestID;
 		isPropagatingSegment = true;
 
-		const targetAnnotationsSnapshot = JSON.stringify(
-			annotationStore.getSegmentAnnotations(targetLayer, segmentID)
-		);
-		const draftSnapshot = JSON.stringify(annotationStore.currentAnnotation.annotation);
+		const sourceSnapshot = JSON.stringify(sourceAnnotations);
+		const targetSnapshot = JSON.stringify(annotationStore.getLayerAnnotations(targetLayer));
+		const draftSnapshot = JSON.stringify(draft);
+		const stillCurrent = (layer: number) =>
+			requestID === latestPropagationRequestID &&
+			!splitModeActive &&
+			!showNavigationModal &&
+			nav.layer === layer &&
+			annotationStore.currentSegmentID === segmentID &&
+			JSON.stringify(getSavedSegmentAnnotations(sourceLayer, segmentID)) === sourceSnapshot &&
+			JSON.stringify(annotationStore.getLayerAnnotations(targetLayer)) === targetSnapshot &&
+			JSON.stringify(annotationStore.currentAnnotation.annotation) === draftSnapshot;
 
 		try {
 			const response = await API.propagateSegment({
 				taskId: task.id,
-				method: SEGMENT_PROPAGATION_METHOD,
+				method: tracked ? 'tracked_contour' : 'random_walker',
 				sourceZ: sourceLayer,
 				targetZ: targetLayer,
 				segmentID,
 				sourcePolygons: sourceAnnotations
 			});
 
-			const targetStillMatches =
-				nav.layer === expectedLayerAtResponse &&
-				annotationStore.currentSegmentID === segmentID &&
-				JSON.stringify(annotationStore.getSegmentAnnotations(targetLayer, segmentID)) ===
-					targetAnnotationsSnapshot &&
-				JSON.stringify(annotationStore.currentAnnotation.annotation) === draftSnapshot;
+			if (!stillCurrent(expectedLayerAtResponse)) {
+				console.info('Discarded propagation result because the annotation state changed.');
+				return;
+			}
 
-			if (requestID !== latestPropagationRequestID || !targetStillMatches) {
-				console.info('Discarded propagation result because the target slice state changed.');
+			if (
+				tracked &&
+				(response.meta?.status !== 'ok' ||
+					!response.polygons.length ||
+					response.polygons.some((p) => p.z !== targetLayer || p.segmentID !== segmentID))
+			) {
+				// Notyf accepts HTML. Treat a server-supplied reason as plain text.
+				const reason = response.meta?.reason;
+				notyf.error(
+					typeof reason === 'string' && reason
+						? reason.replaceAll('&', '&amp;').replaceAll('<', '&lt;')
+						: 'No reliable contour found. The target slice was left unchanged.'
+				);
 				return;
 			}
 
 			const propagatedAnnotations = response.polygons.map(polygonPayloadToAnnotation);
-			annotationStore.replaceSegmentAnnotations(targetLayer, segmentID, propagatedAnnotations);
-			annotationStore.resetCurrentAnnotation();
+			if (tracked) {
+				if (!(await reviewContour(propagatedAnnotations, targetLayer))) return;
+				if (!stillCurrent(targetLayer)) return;
+			}
+			annotationStore.replaceSegmentAnnotations(
+				targetLayer,
+				segmentID,
+				propagatedAnnotations,
+				tracked ? 'back' : 'front'
+			);
+			if (!tracked) annotationStore.resetCurrentAnnotation();
 			hasUnsavedChanges = checkForUnsavedChanges();
 			if (navigateToTargetOnSuccess) {
 				nav.setLayer(targetLayer);
@@ -760,7 +822,8 @@
 
 	loadTask();
 
-	$: if (nav) {
+	// A discarded preview must not change the source for Copy from last slice.
+	$: if (nav && !contourPreview.length) {
 		const currentLayer = nav.layer;
 		if (trackedLayer === null) {
 			trackedLayer = currentLayer;
@@ -846,6 +909,8 @@
 	});
 
 	onDestroy(() => {
+		latestPropagationRequestID += 1;
+		contourDialog?.close('discard');
 		// Restore normal body styles when leaving paint app
 		document.body.style.margin = '';
 		document.body.style.padding = '';
@@ -877,6 +942,7 @@
 			{splitSeedColor}
 			{splitSeeds}
 			{splitPreviewAnnotations}
+			{contourPreview}
 			{splitTargetSegmentID}
 			{splitPreviewSegmentID}
 			onCheckpointData={(data) => {
@@ -896,6 +962,36 @@
 				});
 			}}
 		/>
+
+		<dialog
+			bind:this={contourDialog}
+			aria-label="Review tracked contour"
+			class="fixed top-auto bottom-5 mx-auto rounded-xl p-4 shadow-xl backdrop:bg-transparent"
+		>
+			{#if contourPreview.length}
+				{@const proposed = contourPreview[0]}
+				{@const replacing = layerHasSegment(proposed.z, proposed.segmentID)}
+				<form method="dialog" class="flex flex-wrap items-center justify-center gap-3 text-sm">
+					<div>
+						<strong>Tracked contour · Segment {proposed.segmentID} · z {proposed.z}</strong>
+						<p class="text-gray-600">
+							{replacing
+								? 'The cyan outline will replace this segment on this slice.'
+								: 'The cyan outline will be added behind existing labels.'}
+						</p>
+					</div>
+					<button value="discard" class="rounded-lg border px-4 py-2 hover:bg-gray-100">
+						Discard
+					</button>
+					<button
+						value="accept"
+						class="rounded-lg bg-emerald-700 px-4 py-2 text-white hover:bg-emerald-800"
+					>
+						{replacing ? 'Replace' : 'Accept'}
+					</button>
+				</form>
+			{/if}
+		</dialog>
 
 		<MergePanel
 			annotatedSegmentIDs={annotationStore.knownSegmentIDs}

@@ -260,6 +260,7 @@ manager and navigation store.
 					<label class="text-xs text-gray-500" for="propagation-mode">Propagate Mode</label>
 					<select
 						id="propagation-mode"
+						disabled={propagationInFlight}
 						class="px-2 py-1 text-xs border border-gray-300 rounded bg-white text-gray-700 focus:outline-none focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500"
 						value={propagationMode}
 						on:change={(event) =>
